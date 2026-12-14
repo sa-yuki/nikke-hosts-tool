@@ -948,49 +948,14 @@ class SpeedPathTest(unittest.TestCase):
         self.assertFalse(result["cloud"]["reliable"])  # 第三方配置不等于当前补丁
 
 
-class ResourceDiagnosticTest(BaseTest):
-    def test_find_resource_assets_filters_and_sorts(self):
-        log = os.path.join(self.tmp, "Player.log")
-        with open(log, "w", encoding="utf-8") as f:
-            f.write('{"size":100,"url":"https://sg-gamenative001-1300342648.file.myqcloud.com/a.assetbundle"}\n')
-            f.write('{"size":200,"url":"https://sg-gamenative002-1300342648.file.myqcloud.com/b.assetbundle"}\n')
-            f.write('{"size":300,"url":"https://cloud.nikke-kr.com/catalog.ndb"}\n')
-        got = tool.find_resource_assets(logdir=self.tmp)
-        self.assertEqual([(x[0], x[1]) for x in got], [
-            (200, "sg-gamenative002-1300342648.file.myqcloud.com"),
-            (100, "sg-gamenative001-1300342648.file.myqcloud.com"),
-        ])
-
-    def test_diagnose_reports_better_ip_without_writing(self):
-        host = "sg-gamenative001-1300342648.file.myqcloud.com"
-        alt = "43.174.12.99"
-        with mock.patch.object(tool, "find_current_chunk_path", return_value=None), \
-                mock.patch.object(tool, "find_resource_assets",
-                               return_value=[(1000000, host, "/a.assetbundle")]), \
-                mock.patch.object(tool, "system_ips", return_value=[V4]), \
-                mock.patch.object(tool, "hosts_ips", return_value=[]), \
-                mock.patch.object(tool, "resolve_ips", return_value=[V4, alt]), \
-                mock.patch.object(tool, "quick_tcp", return_value=10), \
-                mock.patch.object(tool, "path_works", return_value=False), \
-                mock.patch.object(tool, "download_once",
-                                  side_effect=lambda ip, *a, **k: 100 if ip == V4 else 200):
-            tool.diagnose_resource_cdn()
-        self.assertIn("发现比当前快", self._stdout.getvalue())
-
-    def test_diagnose_includes_current_chunk(self):
-        chunk = tool.CURRENT_CHUNK_PATHS[0]
-        with mock.patch.object(tool, "find_current_chunk_path", return_value=chunk), \
-                mock.patch.object(tool, "find_resource_assets", return_value=[]), \
-                mock.patch.object(tool, "system_ips", return_value=[V4]), \
-                mock.patch.object(tool, "hosts_ips", return_value=[]), \
-                mock.patch.object(tool, "resolve_ips", return_value=[V4]), \
-                mock.patch.object(tool, "quick_tcp", return_value=10), \
-                mock.patch.object(tool, "path_works", return_value=True), \
-                mock.patch.object(tool, "download_once", return_value=100):
-            tool.diagnose_resource_cdn()
-        out = self._stdout.getvalue()
-        self.assertIn("当前补包分片", out)
-        self.assertIn("chunk/e9", out)
+class MenuTest(BaseTest):
+    def test_removed_option_is_rejected(self):
+        with mock.patch.object(tool, "ask", side_effect=["10", ""]), \
+                mock.patch.object(tool.sys, "argv", ["nikke_ping_tool.py"]):
+            tool.main()
+        output = self._stdout.getvalue()
+        self.assertNotIn("10)", output)
+        self.assertIn("没有这个选项。", output)
 
 
 class HostsParseTest(BaseTest):

@@ -61,6 +61,10 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $tool "启动.bat")        $stage -Force
 Copy-Item (Join-Path $tool "nikke_ping_tool.py") $stage -Force
 Copy-Item (Join-Path $tool "python")          $stage -Recurse -Force
+# 嵌入式 Python 的 ._pth 默认只包含运行时目录和标准库。
+Copy-Item (Join-Path $tool "nkdb.py") (Join-Path $stage "python") -Force
+& (Join-Path $stage "python\python.exe") -B -c "from nkdb import pak_names_file"
+if ($LASTEXITCODE -ne 0) { throw "ZIP 内置 Python 无法加载 nkdb" }
 Copy-Item (Join-Path $root "docs\使用说明.txt") $stage -Force -ErrorAction SilentlyContinue
 
 $zipPath = Join-Path $outDir "nikke-hosts-tool.zip"

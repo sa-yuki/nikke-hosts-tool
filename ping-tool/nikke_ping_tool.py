@@ -1073,15 +1073,6 @@ CURRENT_PATCH_ROOT = "/prdenv/154-b81bacd0d4/StandaloneWindows64/pck"
 CURRENT_CHUNK_PATHS = (
     CURRENT_CHUNK_BASE + "/chunk/e96082245d6be914db81c23967d2fdbf.pak",
 )
-CURRENT_CATALOG_TARGETS = (
-    (27623175, CURRENT_CHUNK_BASE + "/catalog.ndb"),
-    (24772472, CURRENT_PATCH_ROOT + "/dp/5730e6f/catalog.ndb"),
-    (4949186, CURRENT_PATCH_ROOT + "/en/a567828/catalog.ndb"),
-    (5062562, CURRENT_PATCH_ROOT + "/ja/a567828/catalog.ndb"),
-    (31074, CURRENT_PATCH_ROOT + "/saus/75e3adc/catalog.ndb"),
-    (4902088, CURRENT_PATCH_ROOT + "/ko/a567828/catalog.ndb"),
-    (5592398, CURRENT_PATCH_ROOT + "/fd/5771db3/catalog.ndb"),
-)
 DEFAULT_CLOUD_PATHS = CURRENT_CLOUD_PATHS + (
     "/prdenv/153-b264a06854/StandaloneWindows64/pck/core/153.6.p12/catalog.ndb",
 )
@@ -1332,40 +1323,6 @@ def scan_logs_for(pattern, extra_dirs=()):
         except Exception:
             pass
     return found
-
-
-def find_resource_assets(logdir=None, limit=10):
-    """从 Player 日志里找资源正文的 CDN 域名 + 样本路径。
-
-    返回 [(size, host, path), ...]，按样本大小从大到小；只保留 myqcloud 资源域名。
-    """
-    logdir = logdir or os.path.join(os.environ.get("USERPROFILE", ""), "AppData",
-                                    "LocalLow", "com.proximabeta", "NIKKE")
-    best = {}
-    pat = r'\\?"size\\?":\s*(\d+)\s*,\s*\\?"url\\?":\s*\\?"(https?://[^"\\]+)'
-    for name in ("Player.log", "Player-prev.log"):
-        p = os.path.join(logdir, name)
-        if not os.path.exists(p):
-            continue
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
-        except Exception:
-            continue
-        for m in re.finditer(pat, text):
-            size, url = int(m.group(1)), m.group(2).replace("\\/", "/")
-            mm = re.match(r"https://([^/]+)(/.+)$", url)
-            if not mm:
-                continue
-            host, path = mm.group(1), mm.group(2)
-            if "myqcloud.com" not in host or "gamenative" not in host:
-                continue
-            key = host
-            if key not in best or size > best[key][0]:
-                best[key] = (size, path)
-    items = [(size, host, path) for host, (size, path) in best.items()]
-    items.sort(reverse=True)
-    return items[:limit]
 
 
 def find_asset_url():
@@ -3234,89 +3191,8 @@ def handle_choice(choice):
         check_defaults(targets, speed_path)
     elif choice == "9":
         ipv6_menu()
-    elif choice == "10":
-        diagnose_resource_cdn()
     else:
         print("没有这个选项。")
-
-
-def diagnose_resource_cdn():
-    """只读诊断：当前补包分片 + 资源正文 CDN 的 IP 是否有明显更快的选择。"""
-    title("资源包 CDN 诊断（只读）")
-    print("  先测当前实际补包分片（cloud.nikke），再测 Player.log 里的资源正文域名。")
-    print("  这里只比较同一域名的多个 A 记录，不写入 hosts。")
-    print()
-
-    targets = []
-    chunk = find_current_chunk_path()
-    if chunk:
-        targets.append((1073712256, "cloud.nikke-kr.com", chunk, "当前补包分片"))
-    for size, catalog in CURRENT_CATALOG_TARGETS:
-        if path_works(catalog):
-            targets.append((size, "cloud.nikke-kr.com", catalog, "当前资源清单"))
-    for size, host, path in find_resource_assets(limit=10):
-        if not any(h == host and p == path for _, h, p, _ in targets):
-            targets.append((size, host, path, "日志资源"))
-    if not targets:
-        print("  没找到补包分片，也没从 Player.log 找到资源 URL。")
-        print("  先启动游戏、让它下载/加载一次，再回来诊断。")
-        return
-
-    for idx, (size, host, path, label) in enumerate(targets, 1):
-        print("[%d] %s  (%s)" % (idx, host, label))
-        print("    样本: %.2f MB  %s" % (size / 1048576.0, path[:70]))
-        sys_ips = set(system_ips(host, socket.AF_INET))
-        cur_hosts = set(hosts_ips(host))
-        cands = resolve_ips(host, socket.AF_INET)
-        if not cands:
-            print("    解析失败，跳过")
-            continue
-
-        quick = {}
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for ip, ms in zip(cands, ex.map(quick_tcp, cands)):
-                quick[ip] = ms
-        alive = [ip for ip in cands if quick.get(ip) is not None]
-        if not alive:
-            print("    所有候选都连不上，跳过")
-            continue
-
-        rows = []
-
-        def test(ip):
-            return ip, download_once(ip, host, path, 512 * 1024)
-
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            for ip, kbps in ex.map(test, alive):
-                rows.append((ip, quick.get(ip), kbps))
-        rows.sort(key=lambda r: (-(r[2] or 0), r[1] or 999999))
-        width = ip_col_width([r[0] for r in rows])
-        for ip, ms, kbps in rows:
-            marks = []
-            if ip in sys_ips:
-                marks.append("系统 DNS")
-            if ip in cur_hosts:
-                marks.append("hosts")
-            print("    %-*s %4sms  %7s KB/s%s"
-                  % (width, ip_label(ip), ms if ms is not None else "-",
-                     kbps if kbps else "失败",
-                     ("  ← " + " / ".join(marks)) if marks else ""))
-
-        current = cur_hosts or sys_ips
-        current_rows = [r for r in rows if r[0] in current and r[2]]
-        best = max((r[2] for r in rows if r[2]), default=0)
-        current_best = max((r[2] for r in current_rows), default=0)
-        if best and current_best and best > current_best * 1.2:
-            print("    → 发现比当前快 %.0f%% 的 IP；可手动写 hosts 试，工具不自动写。"
-                  % ((best / current_best - 1) * 100))
-        elif current_best:
-            print("    → 当前 DNS/hosts 已经是最快或差距不到 20%，不建议改。")
-        else:
-            print("    → 没有可用的当前 IP 对照，仅列出候选。")
-        print()
-
-    print("  说明: 这是 512KB 抽样，不代表 29.8GB 补包/28GB 正文全程；")
-    print("        当前补包分片走 cloud.nikke，hosts 优选有效；正文 sg-gamenative 仍只作诊断。")
 
 
 def main():
@@ -3361,7 +3237,6 @@ def main():
   6) 从备份恢复 hosts
   7) 按默认地址检测（hosts 现有 + 内置默认，不依赖日志）
   9) IP 版本 / IPv6 设置（当前：%s）
- 10) 资源包 CDN 诊断（只读，看看 hosts 有没有优化空间）
   0) 退出
 """ % IP_MODE_SHORT.get(IP_MODE, IP_MODE))
         choice = ask("请选择: ").strip()
