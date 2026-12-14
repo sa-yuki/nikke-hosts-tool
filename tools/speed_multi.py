@@ -60,6 +60,7 @@ def one(ip):
 
 samples = {ip: [] for ip in IPS}
 lat = {ip: [] for ip in IPS}
+WIDTH = max(16, max(len(ip) for ip in IPS) + 2)
 
 for r in range(ROUNDS):
     print("第 %d 轮" % (r + 1))
@@ -68,24 +69,24 @@ for r in range(ROUNDS):
         if kbps:
             samples[ip].append(kbps)
             lat[ip].append(tls_ms)
-            print("   %-16s %5d KB/s   (TLS %dms)" % (ip, kbps, tls_ms))
+            print("   %-*s %5d KB/s   (TLS %dms)" % (WIDTH, ip, kbps, tls_ms))
         else:
-            print("   %-16s 失败: %s" % (ip, note))
+            print("   %-*s 失败: %s" % (WIDTH, ip, note))
         time.sleep(0.3)
 
-print("\n%-16s %8s %8s %8s   %s" % ("IP", "中位数", "最小", "最大", "全部采样(KB/s)"))
+print("\n%-*s %8s %8s %8s   %s" % (WIDTH, "IP", "中位数", "最小", "最大", "全部采样(KB/s)"))
 print("-" * 78)
 rows = []
 for ip in IPS:
     xs = samples[ip]
     if not xs:
-        print("%-16s %s" % (ip, "全部失败"))
+        print("%-*s %s" % (WIDTH, ip, "全部失败"))
         continue
     med = int(statistics.median(xs))
     rows.append((med, ip))
-    print("%-16s %8d %8d %8d   %s" % (ip, med, min(xs), max(xs), xs))
+    print("%-*s %8d %8d %8d   %s" % (WIDTH, ip, med, min(xs), max(xs), xs))
 
 rows.sort(reverse=True)
 print("\n按中位数排序：")
 for i, (med, ip) in enumerate(rows, 1):
-    print("  %d) %-16s %d KB/s" % (i, ip, med))
+    print("  %d) %-*s %d KB/s" % (i, WIDTH, ip, med))

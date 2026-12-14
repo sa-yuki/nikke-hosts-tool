@@ -3,6 +3,8 @@
 
 # ---- 运行时产物（跑一次程序就会生成，不要提交）----
 speed_path.txt
+/catalog.ndb
+manifest_id.txt
 default-check.txt
 hosts-recommended.txt
 apply-log.txt
@@ -10,6 +12,15 @@ backup/
 _pending.json
 _restore.json
 _default_map.txt
+ping-tool/config.json
+ping-tool/ipv6-seeds.txt
+
+# ---- 本地临时凭据（只在提交时用，切勿入库）----
+.github_token
+.env
+
+# ---- 测试临时目录 ----
+.test-tmp-*/
 
 # ---- Python ----
 __pycache__/

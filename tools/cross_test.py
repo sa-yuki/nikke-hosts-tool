@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """交叉矩阵：每个域名 x 若干个已验证可用的边缘 IP，测 TCP 延迟 + 证书是否覆盖该域名。
 目的：确认能不能把多个域名合并到同一个（最快的）边缘 IP 上。
+支持 IPv4 / IPv6：IPv6 候选来自 ping-tool/ipv6-seeds.txt。
 """
 import socket
 import ssl
@@ -8,6 +9,7 @@ import time
 import tempfile
 import os
 import json
+import ipaddress
 
 TIMEOUT = 1.5
 ATTEMPTS = 3
@@ -26,6 +28,35 @@ IPS = [
     "43.132.65.38", "43.152.186.225", "108.156.144.16",
     "18.65.214.31", "43.174.196.205",
 ]
+
+V6_SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                            "ping-tool", "ipv6-seeds.txt")
+
+
+def load_v6_ips():
+    out = []
+    try:
+        with open(V6_SEED_FILE, "r", encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.split("#", 1)[0].strip()
+                if not s:
+                    continue
+                for sep in ("=", ",", "\t"):
+                    s = s.replace(sep, " ")
+                for token in s.split():
+                    try:
+                        addr = ipaddress.ip_address(token.strip("[]"))
+                    except ValueError:
+                        continue
+                    if addr.version == 6 and addr.is_global and str(addr) not in out:
+                        out.append(str(addr))
+    except Exception:
+        pass
+    return out
+
+
+IPS += load_v6_ips()
+WIDTH = max(14, max(len(ip) for ip in IPS) + 2)
 
 ctx = ssl.create_default_context()
 ctx.check_hostname = False
@@ -96,7 +127,7 @@ for ip in IPS:
 rows = []
 print("%-26s" % "domain", end="")
 for ip in IPS:
-    print("%14s" % ip, end="")
+    print("%*s" % (WIDTH, ip), end="")
 print()
 for d in DOMAINS:
     line = "%-26s" % d
@@ -106,7 +137,7 @@ for d in DOMAINS:
         else:
             names = cert_names(ip, d)
             cell = ("%dms%s" % (lat[ip], "OK" if covers(names, d) else "--"))
-        line += "%14s" % cell
+        line += "%*s" % (WIDTH, cell)
         rows.append({"domain": d, "ip": ip, "ms": lat[ip], "match": cell.endswith("OK")})
     print(line)
 
@@ -119,7 +150,7 @@ for d in DOMAINS:
         b = cand[0]
         best[d] = b
         alts = ", ".join("%s(%dms)" % (c["ip"], c["ms"]) for c in cand[:3])
-        print("  %-26s %-16s %4dms   候选: %s" % (d, b["ip"], b["ms"], alts))
+        print("  %-26s %-*s %4dms   候选: %s" % (d, WIDTH, b["ip"], b["ms"], alts))
     else:
         print("  %-26s 无匹配" % d)
 

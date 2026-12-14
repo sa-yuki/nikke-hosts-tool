@@ -68,16 +68,18 @@ def speed(ip):
     }
 
 
-print("%-16s %8s %8s %10s %8s %10s" % ("ip", "连接ms", "首字节ms", "下载bytes", "耗时s", "KB/s"))
+WIDTH = max(16, max(len(ip) for ip in IPS) + 2)
+
+print("%-*s %8s %8s %10s %8s %10s" % (WIDTH, "ip", "连接ms", "首字节ms", "下载bytes", "耗时s", "KB/s"))
 results = []
 for ip in IPS:
     try:
         r = speed(ip)
         results.append(r)
-        print("%-16s %8d %8d %10d %8.2f %10d" % (
-            r["ip"], r["conn_ms"], r["first_byte_ms"], r["bytes"], r["sec"], r["kbps"]))
+        print("%-*s %8d %8d %10d %8.2f %10d" % (
+            WIDTH, r["ip"], r["conn_ms"], r["first_byte_ms"], r["bytes"], r["sec"], r["kbps"]))
     except Exception as e:
-        print("%-16s  FAIL  %s: %s" % (ip, type(e).__name__, e))
+        print("%-*s  FAIL  %s: %s" % (WIDTH, ip, type(e).__name__, e))
 
 ok = [r for r in results if r["kbps"] > 0]
 if ok:

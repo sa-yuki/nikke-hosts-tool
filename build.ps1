@@ -22,6 +22,11 @@ python -m PyInstaller --version 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "    未安装，正在安装..." -ForegroundColor Yellow
     python -m pip install --disable-pip-version-check pyinstaller
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 安装失败" }
+}
+
+if (-not (Test-Path (Join-Path $root "assets\app.ico"))) {
+    throw "找不到 assets\app.ico"
 }
 
 Write-Host "==> 打包单文件 exe" -ForegroundColor Cyan
@@ -32,6 +37,10 @@ python -m PyInstaller --onefile --console --clean --noconfirm `
     --icon (Join-Path $root "assets\app.ico") `
     --distpath $outDir --workpath $work --specpath $work `
     (Join-Path $tool "nikke_ping_tool.py")
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败" }
+if (-not (Test-Path (Join-Path $outDir "nikke-hosts-tool.exe"))) {
+    throw "没有生成 release\nikke-hosts-tool.exe"
+}
 
 Write-Host "==> 准备嵌入式 Python" -ForegroundColor Cyan
 if (-not (Test-Path (Join-Path $tool "python\python.exe"))) {
@@ -39,7 +48,11 @@ if (-not (Test-Path (Join-Path $tool "python\python.exe"))) {
     New-Item -ItemType Directory -Force -Path $work | Out-Null
     Write-Host "    下载 $pyUrl"
     Invoke-WebRequest -Uri $pyUrl -OutFile $tmp -UseBasicParsing
+    if (-not (Test-Path $tmp)) { throw "下载嵌入式 Python 失败" }
     Expand-Archive -Path $tmp -DestinationPath (Join-Path $tool "python") -Force
+    if (-not (Test-Path (Join-Path $tool "python\python.exe"))) {
+        throw "嵌入式 Python 解压失败"
+    }
 }
 
 Write-Host "==> 生成 zip 包" -ForegroundColor Cyan
@@ -53,6 +66,7 @@ Copy-Item (Join-Path $root "docs\使用说明.txt") $stage -Force -ErrorAction S
 $zipPath = Join-Path $outDir "nikke-hosts-tool.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+if (-not (Test-Path $zipPath)) { throw "生成 zip 失败" }
 Remove-Item $stage -Recurse -Force
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 
