@@ -35,6 +35,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 
 if getattr(sys, "frozen", False):
     # 单文件 exe：脚本被解压到临时目录，配置/日志必须落在 exe 旁边
@@ -1044,6 +1045,8 @@ def download_multi(ip, domain, path, threads=SPEED_THREADS,
 
 SPEED_CACHE = os.path.join(BASE, "speed_path.txt")
 SPEED_META = os.path.join(BASE, "speed_path_meta.json")
+CLOUD_ORIGIN = "https://cloud.nikke-kr.com"
+LAUNCHER_VERSION_URL = "https://www.jupiterlauncher.com/api/v1/fleet.repo.game.RepoSVC/GetVersion"
 EPINELPS_GAMECONFIG_RAW = (
     "https://raw.githubusercontent.com/EpinelPS/EpinelPS/main/EpinelPS/gameconfig.json"
 )
@@ -1058,9 +1061,7 @@ GITHUB_MIRRORS = (
 )
 SPEED_META_TTL = 12 * 3600
 
-# EpinelPS 的 gameconfig.json（2026-12，游戏 154.8.6）给出了当前
-# StaticData.pack 地址；它比 153 的 catalog 更接近当前版本，作为首选测速目标。
-# 游戏更新后路径失效会自动跳过，再退回下面的 153 历史路径。
+BUNDLED_GAME_VERSION = "154.8.6"
 CURRENT_CLOUD_PATHS = (
     "/prdenv/154-c1495893d5/staticdata/data/qa-261203-12b/588579/mpk/StaticData.pack",
 )
@@ -1157,31 +1158,138 @@ def write_speed_meta(path, version, source):
         return False
 
 
-def fetch_latest_cloud_path(timeout=4):
-    """从 EpinelPS 的 gameconfig.json 取当前 StaticData.pack 地址。
+def read_version_json(response):
+    """只解析完整的版本配置，超限时不能把截断的前缀当作有效响应。"""
+    limit = 256 * 1024
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        return None
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
-    依次尝试 gh-proxy 等 GitHub 镜像，最后回退 raw.githubusercontent.com。
-    返回 (path, version) 或 (None, None)。
-    """
-    urls = [mirror + EPINELPS_GAMECONFIG_RAW for mirror in GITHUB_MIRRORS]
-    urls.append(EPINELPS_GAMECONFIG_RAW)
-    for url in urls:
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "nikke-hosts-tool/0.4.8"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            static_url = (data.get("StaticDataMpk") or {}).get("Url") or ""
-            parsed = urllib.parse.urlparse(static_url)
-            if parsed.scheme != "https" or parsed.hostname != "cloud.nikke-kr.com":
+
+def fetch_official_game_version(timeout=4):
+    """读取国际服 PC 正式分支的游戏版本，忽略预下载和启动器版本。"""
+    request = urllib.request.Request(
+        LAUNCHER_VERSION_URL, data=json.dumps({"game_id": 16601, "branch_id": 1}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "nikke-hosts-tool",
+                 "Referer": "https://nikke-en.com/"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status != 200 or response.geturl() != LAUNCHER_VERSION_URL:
+                return None
+            data = read_version_json(response)
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    result = data and data.get("result")
+    info = data and data.get("version_info")
+    if (not isinstance(result, dict) or result.get("error_code") != 0
+            or not isinstance(info, dict) or str(info.get("game_id")) != "16601"
+            or str(info.get("branch_id")) != "1" or not isinstance(info.get("version_name"), str)):
+        return None
+    # 官方返回的名称中 Official 也可能拼作 Offcial。
+    match = re.fullmatch(r"NIKKE\.PC_Offi?cial_GL_([0-9]+\.[0-9]+\.[0-9]+)", info["version_name"])
+    return match.group(1) if match else None
+
+
+def repository_game_version(config):
+    version = config.get("TargetVersion")
+    return version if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else None
+
+
+class GameVersionLookup:
+    """一次测速内复用启动器版本、日志和备用配置，避免跨次沿用旧版本。"""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.configs = {}
+
+    @cached_property
+    def official(self):
+        version = fetch_official_game_version(self.timeout)
+        if version:
+            print("  官方启动器游戏版本 %s" % version)
+        return version
+
+    @cached_property
+    def log_paths(self):
+        install = game_install_dir()
+        extra = []
+        if install:
+            for sub in ("Launcher\\log", "Launcher\\Cache", "Launcher\\intl_service"):
+                directory = os.path.join(install, sub)
+                if os.path.isdir(directory):
+                    extra.append(directory)
+        return scan_logs_for_all(r"https://cloud\.nikke-kr\.com(/[^\s'\"<>]+)", extra)
+
+    def epinel_configs(self, mirrors_first=False):
+        mirrors = [mirror + EPINELPS_GAMECONFIG_RAW for mirror in GITHUB_MIRRORS]
+        urls = mirrors + [EPINELPS_GAMECONFIG_RAW] if mirrors_first else [EPINELPS_GAMECONFIG_RAW] + mirrors
+        for url in urls:
+            if url not in self.configs:
+                try:
+                    request = urllib.request.Request(url, headers={"User-Agent": "nikke-hosts-tool"})
+                    with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                        self.configs[url] = read_version_json(response)
+                except (OSError, http.client.HTTPException, ValueError):
+                    self.configs[url] = None
+            if self.configs[url]:
+                yield self.configs[url]
+
+    def patch_roots(self):
+        """先用客户端记录的官方目录，缺失时再用匹配版本的内置目录和仓库。"""
+        pattern = r"(/prdenv/[0-9]+-[a-f0-9]+/StandaloneWindows64/pck)/"
+        release = self.official
+        for path in self.log_paths:
+            match = re.match(pattern, path)
+            if match:
+                yield match.group(1), "客户端日志", release
+        if release == BUNDLED_GAME_VERSION:
+            yield CURRENT_PATCH_ROOT, "内置目录", release
+        for config in self.epinel_configs():
+            base = config.get("ResourceBaseURL")
+            if not isinstance(base, str):
                 continue
-            path = parsed.path
-            if not is_big_file(path):
-                continue
-            print("  配置来源: %s" % urllib.parse.urlparse(url).hostname)
-            return path, str(data.get("TargetVersion") or "")
-        except Exception:
+            match = re.fullmatch(r"https://cloud\.nikke-kr\.com(/prdenv/[0-9]+-[a-f0-9]+)/\{Platform\}", base)
+            if match:
+                yield match.group(1) + "/StandaloneWindows64/pck", "EpinelPS", release or repository_game_version(config)
+
+
+def fetch_latest_cloud_path(timeout=4, *, lookup=None):
+    """返回已验证的 StaticData 路径和版本来源报告的游戏版本。"""
+    lookup = lookup or GameVersionLookup(timeout)
+    version = lookup.official
+    pattern = r"/prdenv/([0-9]+)-[a-f0-9]+/staticdata/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)*StaticData\.pack"
+    paths = {path: "客户端日志" for path in lookup.log_paths if re.fullmatch(pattern, path)}
+    if version == BUNDLED_GAME_VERSION:
+        for path in CURRENT_CLOUD_PATHS:
+            paths.setdefault(path, "内置配置")
+    for path, source in paths.items():
+        if version and not path.startswith("/prdenv/" + version.split(".")[0] + "-"):
             continue
+        if path_works(path):
+            print("  使用%s中的 StaticData 地址" % source)
+            write_speed_meta(path, version or "", "official" if version else "log")
+            return path, version or ""
+    for config in lookup.epinel_configs(mirrors_first=True):
+        static = config.get("StaticDataMpk")
+        url = static.get("Url") if isinstance(static, dict) else None
+        if not isinstance(url, str) or not url.startswith(CLOUD_ORIGIN + "/"):
+            continue
+        path = url[len(CLOUD_ORIGIN):]
+        if not re.fullmatch(pattern, path) or not path_works(path):
+            continue
+        sample_version = repository_game_version(config)
+        if sample_version and not path.startswith("/prdenv/" + sample_version.split(".")[0] + "-"):
+            sample_version = None
+        print("  使用 EpinelPS 备用 StaticData 地址")
+        if sample_version:
+            print("  EpinelPS 配置中的游戏版本 %s" % sample_version)
+        write_speed_meta(path, sample_version or "", "epinelps")
+        return path, sample_version or ""
     return None, None
 
 
@@ -1346,7 +1454,7 @@ def valid_catalog_header(header, total):
             and all(start < stop for start, stop in zip(offsets, offsets[1:])))
 
 
-def manifest_ids(root):
+def manifest_ids(root, log_paths=None):
     override = os.environ.get("NIKKE_TOOL_MANIFEST_ID")
     if override is not None:
         return [int(override)] if re.fullmatch(r"[0-9]{1,9}", override) else []
@@ -1358,15 +1466,18 @@ def manifest_ids(root):
             seed = max(seed, int(saved))
     except (OSError, ValueError):
         pass
-    pattern = re.escape("cloud.nikke-kr.com" + root) + r"/latest-([0-9]{1,9})\.txt"
-    hints = [int(value) for value in scan_logs_for_all(pattern)]
+    pattern = re.escape(root) + r"/latest-([0-9]{1,9})\.txt"
+    if log_paths is None:
+        hints = [int(value) for value in scan_logs_for_all(r"cloud\.nikke-kr\.com" + pattern)]
+    else:
+        hints = [int(match.group(1)) for path in log_paths if (match := re.match(pattern, path))]
     return sorted(set(range(seed, seed + 4)) | set(sorted(hints, reverse=True)[:2]) | {659}, reverse=True)
 
 
 def fetch_core_version(url, timeout):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
-            if response.geturl() != url:
+            if response.status != 200 or response.geturl() != url:
                 return None
             body = response.read(16385)
             if len(body) > 16384:
@@ -1405,30 +1516,37 @@ def catalog_header(url, timeout):
     return None
 
 
-def fetch_official_sample(timeout=3):
-    """由公开配置定位 Windows 目录，用官方清单和 NKDB 索引核实测速样本。"""
-    try:
-        with urllib.request.urlopen(EPINELPS_GAMECONFIG_RAW, timeout=timeout) as response:
-            config = json.loads(response.read(65536))
-        base = config.get("ResourceBaseURL")
-        match = re.fullmatch(r"https://cloud\.nikke-kr\.com(/prdenv/[0-9]+-[a-f0-9]+)/\{Platform\}", base)
-        if not match:
+def core_matches_game_release(game_release, core_version):
+    """只比较主、次版本。补丁修订号有 b19、p12 等格式，不能用客户端末位推算。"""
+    core = re.fullmatch(r"([0-9]+\.[0-9]+)\.[bp][0-9]+", core_version or "")
+    return bool(core and (not game_release or game_release.rsplit(".", 1)[0] == core.group(1)))
+
+
+def verified_catalog(lookup):
+    """官方目录、备用目录依次尝试，只接受清单与 NKDB 索引均有效的版本。"""
+    seen = set()
+    for root, source, release in lookup.patch_roots():
+        # 仓库与镜像可能共用目录，但 TargetVersion 所属的主、次版本不同。
+        key = (root, release.rsplit(".", 1)[0] if release else None)
+        if key in seen or (release and not root.startswith("/prdenv/" + release.split(".")[0] + "-")):
+            continue
+        seen.add(key)
+        ids = manifest_ids(root, lookup.log_paths)
+        if not ids:
             return None
-        root = match.group(1) + "/StandaloneWindows64/pck"
-        origin = "https://cloud.nikke-kr.com"
-        ids = manifest_ids(root)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            requests = [(serial, pool.submit(fetch_core_version, origin + root + "/latest-%d.txt" % serial,
-                                             timeout)) for serial in ids]
+            requests = [(serial, pool.submit(fetch_core_version, CLOUD_ORIGIN + root + "/latest-%d.txt" % serial,
+                                             lookup.timeout)) for serial in ids]
         tried = set()
         for serial, future in requests:
             version = future.result()
-            if not version or version in tried:
+            if (version in tried or not core_matches_game_release(release, version)
+                    or not root.startswith("/prdenv/" + version.split(".")[0] + "-")):
                 continue
             tried.add(version)
             path = root + "/core/" + version + "/catalog.ndb"
             try:
-                result = catalog_header(origin + path, timeout)
+                result = catalog_header(CLOUD_ORIGIN + path, lookup.timeout)
             except (OSError, http.client.HTTPException, ValueError):
                 continue
             if not result:
@@ -1440,32 +1558,34 @@ def fetch_official_sample(timeout=3):
                         cache.write(str(serial))
                 except OSError:
                     pass
-            print("  官方清单 latest-%d.txt，core %s" % (serial, version))
-            fingerprint = hashlib.sha256(header[:4096]).hexdigest()
-            if (path == CURRENT_CHUNK_BASE + "/catalog.ndb" and total == 27623175
-                    and fingerprint == "d4c487b0939572ab78b8b51b891d06dc0b1df7290f565c7ff1e190aedc17b489"):
-                return CURRENT_CHUNK_PATHS[0], True
-            return path, False
-        return None
-    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
-        return None
+            if release and not lookup.official:
+                print("  EpinelPS 备用游戏版本 %s" % release)
+            print("  官方 CDN 清单 latest-%d.txt，core %s（目录来自%s）" % (serial, version, source))
+            return path, header, total
+    return None
 
 
-def find_catalog_path():
+def fetch_official_sample(timeout=3, *, lookup=None):
+    """优先使用官方客户端和 CDN 信息，按已校验的目录与指纹选择测速样本。"""
+    result = verified_catalog(lookup or GameVersionLookup(timeout))
+    if not result:
+        return None
+    path, header, total = result
+    fingerprint = hashlib.sha256(header[:4096]).hexdigest()
+    if (path == CURRENT_CHUNK_BASE + "/catalog.ndb" and total == 27623175
+            and fingerprint == "d4c487b0939572ab78b8b51b891d06dc0b1df7290f565c7ff1e190aedc17b489"):
+        return CURRENT_CHUNK_PATHS[0], True
+    return path, False
+
+
+def find_catalog_path(*, lookup=None):
     """寻找可测速的大文件路径。
 
     优先当前运行日志，其次在线 StaticData 作为吞吐参考，最后才尝试历史路径。
     缓存不再作为优先来源：旧版本文件即使仍返回 206，也不能证明它属于当前补丁。
     """
-    install = game_install_dir()
-    extra = []
-    if install:
-        for sub in ("Launcher\\log", "Launcher\\Cache", "Launcher\\intl_service"):
-            d = os.path.join(install, sub)
-            if os.path.isdir(d):
-                extra.append(d)
-
-    candidates = scan_logs_for_all(r"cloud\.nikke-kr\.com(/[^\s'\"]+)", extra)
+    lookup = lookup or GameVersionLookup(4)
+    candidates = [path for path in lookup.log_paths if not path.endswith("/StaticData.pack")]
     candidates.sort(key=lambda p: (0 if is_big_file(p) else 1, -len(p)))
     fallback = None
     for path in candidates:
@@ -1478,14 +1598,10 @@ def find_catalog_path():
         if fallback is None:
             fallback = path
 
-    # StaticData 来自第三方 gameconfig，只是 cloud 大文件的备用测速样本，
-    # 不是当前补丁 chunk 的等价物；调用方不得据此把测速标记为当前补丁速度。
-    latest, version = fetch_latest_cloud_path()
-    if latest and path_works(latest) and is_big_file(latest):
+    latest, _ = fetch_latest_cloud_path(lookup=lookup)
+    if latest:
         write_cache(latest)
-        write_speed_meta(latest, version, "epinelps")
-        print("  已获取 StaticData 备用测速地址（版本 %s）：%s"
-              % (version or "未知", latest[:70]))
+        print("  已获取 StaticData 备用测速地址：%s" % latest[:70])
         return latest
 
     # 仅作 CDN 连通性/吞吐参考，不可标记为当前版本补丁路径。
@@ -1544,7 +1660,7 @@ def is_big_file(path):
 
 
 def scan_logs_for_all(pattern, extra_dirs=()):
-    """在日志里找所有匹配的路径，返回去重后的列表（按文件修改时间新的优先）。"""
+    """优先读取 Player.log，每份日志中优先采用最近出现的路径。"""
     files = []
     logdir = os.path.join(os.environ.get("USERPROFILE", ""), "AppData", "LocalLow", "com.proximabeta", "NIKKE")
     for name in ("Player.log", "Player-prev.log"):
@@ -1563,7 +1679,7 @@ def scan_logs_for_all(pattern, extra_dirs=()):
                 continue
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            found.extend(re.findall(pattern, text))
+            found.extend(reversed(re.findall(pattern, text)))
         except Exception:
             pass
     return list(dict.fromkeys(found))
@@ -1582,35 +1698,84 @@ def verify_online_chunk(path, timeout=3):
         return False
 
 
-def catalog_pak_names():
-    """只读已导出的 core SQLite 清单，最多返回三个不同的分片名。"""
+def _catalog_ndb_paths():
+    """候选的加密 catalog.ndb（NKDB 清单）位置，去重后逐个产出。"""
+    roots = [BASE]
+    install = game_install_dir()
+    if install:
+        roots.append(os.path.join(install, "Unity", "com_proximabeta_NIKKE",
+                                  "com.shiftup.patch"))
+    seen = []
+    for root in roots:
+        for cand in (os.path.join(root, "catalog.ndb"),
+                     os.path.join(root, "core", "catalog.ndb"),
+                     os.path.join(root, "..", "catalog.ndb")):
+            cand = os.path.normpath(cand)
+            if cand not in seen:
+                seen.append(cand)
+                yield cand
+
+
+def latest_catalog_url(timeout=4):
+    """与测速共用官方清单与 NKDB 索引校验。"""
+    result = verified_catalog(GameVersionLookup(timeout))
+    return CLOUD_ORIGIN + result[0] if result else None
+
+
+def download_latest_catalog(dest, timeout=60, *, catalog_path=None):
+    """下载最新 catalog.ndb 到 dest（原子写入），成功返回 True，失败返回 False。"""
+    url = CLOUD_ORIGIN + catalog_path if catalog_path else latest_catalog_url()
+    if not url:
+        return False
     try:
-        import sqlite3
-        from pathlib import Path
+        request = urllib.request.Request(url, headers={"User-Agent": "nikke-hosts-tool"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.geturl() != url:
+                return False
+            data = response.read()
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    if not valid_catalog_header(data, len(data)):
+        return False
+    try:
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+        print("  已下载最新 catalog.ndb：%s（%.1f MB）" % (url, len(data) / 1048576))
+        return True
+    except OSError:
+        return False
+
+
+def catalog_pak_names(catalog_path=None):
+    """返回核心桶资源分片名（chunk 文件名，<32hex>.pak），最多三个。
+
+    只从加密的 catalog.ndb（NKDB）就地解密提取；本地没有 catalog.ndb 时，
+    自动定位并下载最新的 catalog.ndb 到 BASE 后再解密。
+    """
+    try:
+        import nkdb as _nkdb
     except ImportError:
         return []
-    override = os.environ.get("NIKKE_TOOL_CATALOG")
-    paths = [Path(override)] if override else [Path(BASE) / name for name in
-                                             ("catalog.dec.ndb", "catalog.dec", "core/catalog.dec")]
-    for path in paths:
-        try:
-            with path.open("rb") as source:
-                if source.read(16) != b"SQLite format 3\x00":
-                    continue
-            database = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-            try:
-                database.execute("PRAGMA trusted_schema=OFF")
-                deadline = time.monotonic() + 1
-                database.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
-                rows = database.execute("SELECT pak_name FROM paks WHERE length(pak_name)=36 LIMIT 128")
-                names = [name.lower() for (name,) in rows if isinstance(name, str)
-                         and re.fullmatch(r"[a-fA-F0-9]{32}\.pak", name)]
-                if names:
-                    return list(dict.fromkeys(names))[:3]
-            finally:
-                database.close()
-        except (OSError, ValueError, sqlite3.Error):
+    for path in _catalog_ndb_paths():
+        if not os.path.isfile(path):
             continue
+        try:
+            names = _nkdb.pak_names_file(path)
+        except (OSError, ValueError, _nkdb.zlib.error):
+            continue
+        if names:
+            return names[:3]
+    # 本地没有 NKDB：自动下载最新 catalog.ndb 到 BASE，再解密。
+    local = os.path.join(BASE, "catalog.ndb")
+    if download_latest_catalog(local, catalog_path=catalog_path):
+        try:
+            names = _nkdb.pak_names_file(local)
+        except (OSError, ValueError, _nkdb.zlib.error):
+            return []
+        if names:
+            return names[:3]
     return []
 
 
@@ -1618,7 +1783,8 @@ def cloud_speed_candidates():
     chunk = find_current_chunk_path()
     if chunk:
         yield chunk, "local"
-    sample = fetch_official_sample()
+    lookup = GameVersionLookup(timeout=3)
+    sample = fetch_official_sample(lookup=lookup)
     if sample:
         path, known = sample
         base = path.split("/chunk/")[0] if known else path.rsplit("/", 1)[0]
@@ -1628,14 +1794,14 @@ def cloud_speed_candidates():
             if candidate not in tried and verify_online_chunk(candidate):
                 tried.add(candidate)
                 yield candidate, "ranges"
-        for name in catalog_pak_names():
+        for name in catalog_pak_names(base + "/catalog.ndb"):
             candidate = base + "/chunk/" + name
             if candidate not in tried and verify_online_chunk(candidate):
                 tried.add(candidate)
-                yield candidate, "sqlite"
+                yield candidate, "ndb"
         if path not in tried:
             yield path, "known" if known else "catalog"
-    fallback = find_catalog_path()
+    fallback = find_catalog_path(lookup=lookup)
     if fallback and is_big_file(fallback):
         yield fallback, "fallback"
 
@@ -1668,12 +1834,12 @@ def pick_speed_target():
             print("  测速路径: cloud.nikke-kr.com  [%s]" % cloud_path[:60])
             if is_current:
                 print("            实测 %d KB/s —— 当前实际补包分片，用它给 cloud 候选排速度" % k)
-            elif source == "sqlite":
-                print("            实测 %d KB/s —— SQLite 清单分片，仅作 CDN 参考" % k)
+            elif source == "ndb":
+                print("            实测 %d KB/s —— catalog.ndb 清单分片，仅作 CDN 参考" % k)
             elif source in ("known", "catalog"):
                 label = "匹配清单指纹的已知分片" if source == "known" else "官方资源清单"
                 print("            实测 %d KB/s —— %s，未确认本机补丁版本，仅作 CDN 参考" % (k, label))
-            elif meta and meta.get("path") == cloud_path and meta.get("source") == "epinelps":
+            elif meta and meta.get("path") == cloud_path and cloud_path.endswith("/StaticData.pack"):
                 print("            实测 %d KB/s —— StaticData 备用样本，仅作 CDN 参考，不代表当前补丁" % k)
             else:
                 print("            实测 %d KB/s —— 仅作 CDN 边缘吞吐参考，不参与最终排序" % k)

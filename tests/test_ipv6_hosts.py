@@ -15,9 +15,11 @@ import os
 import shutil
 import socket
 import struct
+import sys
 import time
 import unittest
 import uuid
+import zlib
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +28,10 @@ TOOL_PATH = os.path.join(ROOT, "ping-tool", "nikke_ping_tool.py")
 spec = importlib.util.spec_from_file_location("nikke_ping_tool", TOOL_PATH)
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
+
+# catalog_pak_names() 内部会 import nkdb；测试也直接用它构造 NKDB 样本
+sys.path.insert(0, os.path.join(ROOT, "ping-tool"))
+import nkdb  # noqa: E402
 
 V4 = "43.174.12.42"
 V4B = "43.174.12.99"
@@ -396,33 +402,89 @@ class EdgeOneDiscoveryTest(unittest.TestCase):
             self.assertEqual(tool.discover_edgeone_v6(DOMAIN), [])
 
 
+def _build_nkdb(segments_plain, key=b"0123456789abcdef"):
+    """构造最小 NKDB 容器（每段 zlib 压缩后 AES-128-OFB 加密），供测试用。"""
+    rk = nkdb._key_expansion(key)
+    header = b"NKDB" + struct.pack(">I", 1) + key + struct.pack(">II", 65536, len(segments_plain))
+    data_start = 32 + (len(segments_plain) + 1) * 4
+    ciphertext = bytearray()
+    offsets = [data_start]
+    cur = data_start
+    for idx, plain in enumerate(segments_plain):
+        iv = struct.pack("<ii", idx, cur) + b"\x00" * 8
+        enc = nkdb._ofb_crypt(zlib.compress(plain), key, iv, rk)
+        ciphertext += enc
+        cur += len(enc)
+        offsets.append(cur)
+    out = bytearray(header)
+    for off in offsets:
+        out += int(off).to_bytes(4, "big")
+    out += ciphertext
+    return bytes(out)
+
+
 class ManifestDiscoveryTest(BaseTest):
-    def test_exported_catalog_filters_names_and_falls_back(self):
-        import sqlite3
-        location = os.path.join(self.tmp, "catalog.dec")
-        database = sqlite3.connect(location)
+    def test_nkdb_catalog_extracts_names_and_falls_back(self):
         name = "ab" * 16 + ".pak"
-        try:
-            database.execute("CREATE TABLE paks (pak_id INTEGER PRIMARY KEY, pak_name TEXT)")
-            database.executemany("INSERT INTO paks(pak_name) VALUES (?)",
-                                 [(name,), (name,), ("../" + name,), ("z" * 32 + ".pak",)])
-            database.commit()
-        finally:
-            database.close()
+        other = "cd" * 16 + ".pak"
+        seg = b"garbage " + name.encode() + b" xyz " + other.encode() + b" tail"
+        raw = _build_nkdb([seg])
+        location = os.path.join(self.tmp, "catalog.ndb")
+        with open(location, "wb") as f:
+            f.write(raw)
         base = "/prdenv/160-abc/StandaloneWindows64/pck/core/160.2.b3"
         catalog = base + "/catalog.ndb"
-        with mock.patch.dict(os.environ, NIKKE_TOOL_CATALOG=location), \
+        with mock.patch.object(tool, "_catalog_ndb_paths", return_value=[location]), \
+                mock.patch.object(tool, "download_latest_catalog", return_value=False), \
                 mock.patch.object(tool, "find_current_chunk_path", return_value=None), \
                 mock.patch.object(tool, "local_chunk_hashes", return_value=[]), \
                 mock.patch.object(tool, "fetch_official_sample", return_value=(catalog, False)), \
                 mock.patch.object(tool, "verify_online_chunk", return_value=True) as verify:
-            self.assertEqual(tool.catalog_pak_names(), [name])
-            self.assertEqual(next(tool.cloud_speed_candidates()), (base + "/chunk/" + name, "sqlite"))
+            self.assertEqual(tool.catalog_pak_names(), [name, other])
+            self.assertEqual(next(tool.cloud_speed_candidates()),
+                             (base + "/chunk/" + name, "ndb"))
             verify.return_value = False
             self.assertEqual(next(tool.cloud_speed_candidates()), (catalog, "catalog"))
-            os.environ["NIKKE_TOOL_CATALOG"] = os.path.join(self.tmp, "missing.ndb")
+        with mock.patch.object(tool, "_catalog_ndb_paths", return_value=[]), \
+                mock.patch.object(tool, "download_latest_catalog", return_value=False):
             self.assertEqual(tool.catalog_pak_names(), [])
-            self.assertFalse(os.path.exists(os.environ["NIKKE_TOOL_CATALOG"]))
+
+    def test_auto_fetch_latest_catalog_when_local_missing(self):
+        name = "ef" * 16 + ".pak"
+        seg = b"head " + name.encode() + b" tail"
+        raw = _build_nkdb([seg])
+        location = os.path.join(self.tmp, "catalog.ndb")
+
+        def download(dest, timeout=60, *, catalog_path=None):
+            with open(dest, "wb") as f:
+                f.write(raw)
+            return True
+
+        with mock.patch.object(tool, "_catalog_ndb_paths", return_value=[]), \
+                mock.patch.object(tool, "download_latest_catalog", side_effect=download) as dl:
+            self.assertEqual(tool.catalog_pak_names(), [name])
+            dl.assert_called_once_with(location, catalog_path=None)
+
+    def test_sample_reuses_verified_catalog_for_download(self):
+        root = "/prdenv/160-abc/StandaloneWindows64/pck"
+        path = root + "/core/160.2.b3/catalog.ndb"
+        response = io.BytesIO(_build_nkdb([b"head " + b"ab" * 16 + b".pak tail"]))
+        response.geturl = lambda: tool.CLOUD_ORIGIN + path
+        with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.object(tool, "find_current_chunk_path", return_value=None), \
+                mock.patch.object(tool, "local_chunk_hashes", return_value=[]), \
+                mock.patch.object(tool, "_catalog_ndb_paths", return_value=[]), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[root + "/latest-700.txt"]), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value="160.2.1") as release, \
+                mock.patch.object(tool, "fetch_core_version", return_value="160.2.b3") as core, \
+                mock.patch.object(tool, "catalog_header", return_value=(bytes(4096), 27623175)), \
+                mock.patch.object(tool.urllib.request, "urlopen", return_value=response) as opener, \
+                mock.patch.object(tool, "verify_online_chunk", return_value=False):
+            self.assertEqual(next(tool.cloud_speed_candidates()), (path, "catalog"))
+        release.assert_called_once()
+        core.assert_called_once_with(tool.CLOUD_ORIGIN + root + "/latest-700.txt", 3)
+        opener.assert_called_once_with(mock.ANY, timeout=60)
+        self.assertEqual(opener.call_args.args[0].full_url, tool.CLOUD_ORIGIN + path)
 
     def test_invalid_newest_falls_back_and_caches_verified_serial(self):
         config = {"ResourceBaseURL": "https://cloud.nikke-kr.com/prdenv/160-abc/{Platform}"}
@@ -433,6 +495,7 @@ class ManifestDiscoveryTest(BaseTest):
 
         with mock.patch.dict(os.environ), \
                 mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value=None), \
                 mock.patch.object(tool.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(config).encode())), \
                 mock.patch.object(tool, "fetch_core_version", side_effect=lookup), \
                 mock.patch.object(tool, "catalog_header", side_effect=[None, (bytes(4096), 27623175)]):
@@ -473,21 +536,178 @@ class ManifestDiscoveryTest(BaseTest):
             validate.assert_called_once_with(path)
 
 
-class OfficialSampleTest(unittest.TestCase):
-    def test_manifest_selects_catalog_without_reusing_old_chunk(self):
+class LauncherVersionTest(unittest.TestCase):
+    url = "https://www.jupiterlauncher.com/api/v1/fleet.repo.game.RepoSVC/GetVersion"
+    release = {"game_id": "16601", "branch_id": "1", "version_name": "NIKKE.PC_Offcial_GL_154.8.6"}
+
+    def response(self, body, url=None):
+        response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+        response.geturl = lambda: url or self.url
+        response.status = 200
+        return response
+
+    def test_requests_current_global_pc_release(self):
+        payload = {"result": {"error_code": 0}, "version_info": self.release,
+                   "launcher_version_info": {"version_name": "1.0.0"},
+                   "pre_version_info": {"version_name": "NIKKE.PC_Offcial_GL_155.0.0"}}
+        with mock.patch.object(tool.urllib.request, "urlopen", return_value=self.response(payload)) as opener:
+            self.assertEqual(tool.fetch_official_game_version(timeout=2), "154.8.6")
+        opener.assert_called_once_with(mock.ANY, timeout=2)
+        request = opener.call_args.args[0]
+        self.assertEqual(request.full_url, self.url)
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Referer"), "https://nikke-en.com/")
+        self.assertEqual(json.loads(request.data), {"game_id": 16601, "branch_id": 1})
+
+    def test_rejects_wrong_or_unavailable_release(self):
+        payload = {"result": {"error_code": 0}, "version_info": self.release}
+        for changes in ({"game_id": "999"}, {"branch_id": "2"},
+                        {"version_name": "NIKKE.PC_Offcial_GL_154.8.b19"}):
+            invalid = dict(payload, version_info=dict(self.release, **changes))
+            with self.subTest(changes=changes), \
+                    mock.patch.object(tool.urllib.request, "urlopen", return_value=self.response(invalid)):
+                self.assertIsNone(tool.fetch_official_game_version())
+        for error in (self.response(dict(payload, result={"error_code": 1})),
+                      self.response(dict(payload, version_info=[])), self.response([]),
+                      self.response(json.dumps(payload).encode().ljust(262145) + b"invalid"),
+                      self.response(b"not json"), self.response(payload, "https://other.test/"), TimeoutError()):
+            with self.subTest(error=error), mock.patch.object(tool.urllib.request, "urlopen", side_effect=[error]):
+                self.assertIsNone(tool.fetch_official_game_version())
+
+
+class OfficialSampleTest(BaseTest):
+    def test_launcher_and_player_log_resolve_catalog_without_repository(self):
+        root = tool.CLOUD_ORIGIN + "/prdenv/160-abc/StandaloneWindows64/pck"
+        manifest = root + "/latest-700.txt"
+        catalog = root + "/core/160.2.p12/catalog.ndb"
+        logdir = os.path.join(self.tmp, "AppData", "LocalLow", "com.proximabeta", "NIKKE")
+        os.makedirs(logdir)
+        with open(os.path.join(logdir, "Player.log"), "w", encoding="utf-8") as log:
+            log.write("Downloading %s\n" % manifest.replace("160-abc", "160-aaa"))
+            log.write("Downloading %s\n" % manifest)
+
+        def respond(request, timeout):
+            url = getattr(request, "full_url", request)
+            if url == tool.LAUNCHER_VERSION_URL:
+                release = {"game_id": "16601", "branch_id": "1", "version_name": "NIKKE.PC_Offcial_GL_160.2.1"}
+                response = io.BytesIO(json.dumps({"result": {"error_code": 0}, "version_info": release}).encode())
+                response.status = 200
+            elif url == manifest:
+                response = io.BytesIO(b"6efc6b3\ncore:160.2.p12,123\n")
+                response.status = 200
+            elif url.startswith(root + "/latest-"):
+                raise OSError("unavailable serial")
+            else:
+                self.assertEqual(url, catalog)
+                header = bytearray(4096)
+                struct.pack_into(">4sI16s4I", header, 0, b"NKDB", 1, bytes(16), 65536, 1, 40, 27623175)
+                response = io.BytesIO(header)
+                response.status = 206
+                response.headers = {"Content-Range": "bytes 0-4095/27623175"}
+            response.geturl = lambda: url
+            return response
+
+        with mock.patch.dict(os.environ, USERPROFILE=self.tmp, LOCALAPPDATA=self.tmp), \
+                mock.patch.object(tool.urllib.request, "urlopen", side_effect=respond) as opener:
+            os.environ.pop("NIKKE_TOOL_MANIFEST_ID", None)
+            self.assertEqual(tool.latest_catalog_url(), catalog)
+            urls = [getattr(call.args[0], "full_url", call.args[0]) for call in opener.call_args_list]
+            self.assertEqual(urls.count(tool.LAUNCHER_VERSION_URL), 1)
+            self.assertEqual(urls.count(catalog), 1)
+            with open(os.path.join(self.tmp, "manifest_id.txt"), encoding="ascii") as cache:
+                self.assertEqual(cache.read().strip(), "700")
+
+    def test_official_release_without_logs_uses_matching_bundled_root(self):
+        with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value=tool.BUNDLED_GAME_VERSION), \
+                mock.patch.object(tool, "fetch_core_version", return_value="154.8.b22"), \
+                mock.patch.object(tool, "catalog_header", return_value=(bytes(4096), 27623175)), \
+                mock.patch.object(tool.urllib.request, "urlopen") as opener:
+            self.assertEqual(tool.latest_catalog_url(),
+                             tool.CLOUD_ORIGIN + tool.CURRENT_PATCH_ROOT + "/core/154.8.b22/catalog.ndb")
+            opener.assert_not_called()
+
+    def test_invalid_official_catalog_retries_repository_directory(self):
+        logged = "/prdenv/160-abc/StandaloneWindows64/pck"
+        fallback = "/prdenv/160-def/StandaloneWindows64/pck"
+        config = {"ResourceBaseURL": tool.CLOUD_ORIGIN + "/prdenv/160-def/{Platform}", "TargetVersion": "160.1.9"}
+        calls = []
+
+        def respond(request, timeout):
+            calls.append(request.full_url)
+            return io.BytesIO(json.dumps(config).encode())
+
+        def manifest(url, timeout):
+            calls.append(url)
+            return "160.2.b3"
+
+        with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[logged + "/latest-700.txt"]), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value="160.2.0"), \
+                mock.patch.object(tool, "fetch_core_version", side_effect=manifest), \
+                mock.patch.object(tool, "catalog_header", side_effect=[None, (bytes(4096), 27623175)]), \
+                mock.patch.object(tool.urllib.request, "urlopen", side_effect=respond):
+            self.assertEqual(tool.latest_catalog_url(), tool.CLOUD_ORIGIN + fallback + "/core/160.2.b3/catalog.ndb")
+        self.assertEqual(calls, [tool.CLOUD_ORIGIN + logged + "/latest-700.txt", tool.EPINELPS_GAMECONFIG_RAW,
+                                 tool.CLOUD_ORIGIN + fallback + "/latest-700.txt"])
+        self.assertIn("160.2.0", self._stdout.getvalue())
+        self.assertIn("EpinelPS", self._stdout.getvalue())
+        self.assertNotIn("160.1.9", self._stdout.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "manifest_id.txt")))
+
+    def test_rejects_stale_minor_and_tries_later_repository_mirror(self):
+        logged = "/prdenv/160-abc/StandaloneWindows64/pck"
+        first_repo = "/prdenv/160-def/StandaloneWindows64/pck"
+        second_repo = "/prdenv/160-123/StandaloneWindows64/pck"
+        roots = {
+            "https://raw.test/config": first_repo,
+            "https://mirror-one.test/https://raw.test/config": second_repo,
+            "https://mirror-two.test/https://raw.test/config": "/prdenv/160-456/StandaloneWindows64/pck",
+        }
+        calls = []
+
+        def respond(request, timeout):
+            url = request.full_url
+            calls.append(url)
+            root = roots[url]
+            config = {"ResourceBaseURL": tool.CLOUD_ORIGIN + root.split("/StandaloneWindows64")[0] + "/{Platform}"}
+            return io.BytesIO(json.dumps(config).encode())
+
+        with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.multiple(tool, EPINELPS_GAMECONFIG_RAW="https://raw.test/config",
+                                    GITHUB_MIRRORS=("https://mirror-one.test/", "https://mirror-two.test/")), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[logged + "/latest-700.txt"]), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value="160.2.1"), \
+                mock.patch.object(tool, "fetch_core_version", side_effect=["160.1.b3", "160.2.b4", "160.2.b5"]), \
+                mock.patch.object(tool, "catalog_header", side_effect=[None, (bytes(4096), 27623175)]) as header, \
+                mock.patch.object(tool.urllib.request, "urlopen", side_effect=respond):
+            self.assertEqual(tool.latest_catalog_url(), tool.CLOUD_ORIGIN + second_repo + "/core/160.2.b5/catalog.ndb")
+
+        self.assertEqual(calls, ["https://raw.test/config", "https://mirror-one.test/https://raw.test/config"])
+        self.assertEqual(header.call_count, 2)
+
+    def test_launcher_timeout_falls_back_to_verified_catalog_without_reusing_old_chunk(self):
         total = 27623175
         header = bytearray(4096)
         struct.pack_into(">4sI16s5I", header, 0, b"NKDB", 1, bytes(16), 65536, 2, 44, 3400, total)
         root = "https://cloud.nikke-kr.com/prdenv/160-abc/StandaloneWindows64/pck"
-        config = {"ResourceBaseURL": "https://cloud.nikke-kr.com/prdenv/160-abc/{Platform}"}
+        config = {"ResourceBaseURL": "https://cloud.nikke-kr.com/prdenv/160-abc/{Platform}", "TargetVersion": "160.2.8"}
         manifest = root + "/latest-700.txt"
         catalog = root + "/core/160.2.b3/catalog.ndb"
+        mirror = "https://mirror.test/"
+        calls = []
 
         def respond(url, timeout):
-            if url == tool.EPINELPS_GAMECONFIG_RAW:
+            target = getattr(url, "full_url", url)
+            calls.append(target)
+            if target == tool.LAUNCHER_VERSION_URL:
+                raise TimeoutError()
+            if target in (tool.EPINELPS_GAMECONFIG_RAW, mirror + tool.EPINELPS_GAMECONFIG_RAW):
                 return io.BytesIO(json.dumps(config).encode())
             if url == manifest:
                 response = io.BytesIO(b"6efc6b3\ncore:160.2.b3,123\n")
+                response.status = 200
                 response.geturl = lambda: manifest
                 return response
             self.assertEqual(url.full_url, catalog)
@@ -499,14 +719,58 @@ class OfficialSampleTest(unittest.TestCase):
             return response
 
         with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.object(tool, "GITHUB_MIRRORS", (mirror,)), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
                 mock.patch.object(tool.urllib.request, "urlopen", side_effect=respond):
             self.assertEqual(tool.fetch_official_sample(), (tool.urllib.parse.urlparse(catalog).path, False))
+            self.assertIn("160.2.8", self._stdout.getvalue())
+            self.assertIn("160.2.b3", self._stdout.getvalue())
+            expected = [tool.LAUNCHER_VERSION_URL, tool.EPINELPS_GAMECONFIG_RAW, manifest, catalog]
+            self.assertEqual(calls, expected)
+            calls.clear()
             struct.pack_into(">I", header, 36, 43)
             self.assertIsNone(tool.fetch_official_sample())
+            self.assertEqual(calls, expected + [mirror + tool.EPINELPS_GAMECONFIG_RAW])
+
+    def test_mirror_can_correct_stale_release_for_same_directory(self):
+        base = tool.CLOUD_ORIGIN + "/prdenv/160-abc/"
+        configs = [{"ResourceBaseURL": base + "{Platform}", "TargetVersion": version}
+                   for version in ("160.1.0", "160.2.1")]
+        with mock.patch.dict(os.environ, NIKKE_TOOL_MANIFEST_ID="700"), \
+                mock.patch.object(tool, "fetch_official_game_version", return_value=None), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool.GameVersionLookup, "epinel_configs", return_value=configs), \
+                mock.patch.object(tool, "fetch_core_version", return_value="160.2.b5"), \
+                mock.patch.object(tool, "catalog_header", return_value=(bytes(4096), 27623175)) as header:
+            self.assertEqual(tool.latest_catalog_url(), base + "StandaloneWindows64/pck/core/160.2.b5/catalog.ndb")
+        header.assert_called_once()
+        self.assertIn("160.2.1", self._stdout.getvalue())
+        self.assertNotIn("160.1.0", self._stdout.getvalue())
 
     def test_unavailable_config(self):
-        with mock.patch.object(tool.urllib.request, "urlopen", side_effect=TimeoutError):
+        with mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool.urllib.request, "urlopen", side_effect=TimeoutError):
             self.assertIsNone(tool.fetch_official_sample())
+            self.assertIsNone(tool.latest_catalog_url())
+            self.assertEqual(tool.fetch_latest_cloud_path(), (None, None))
+
+    def test_rejects_invalid_resource_urls_before_requesting_samples(self):
+        base = tool.CLOUD_ORIGIN + "/prdenv/160-abc/"
+        configs = [
+            {"ResourceBaseURL": base + "../{Platform}",
+             "StaticDataMpk": {"Url": base + "staticdata/../StaticData.pack"}},
+            {"ResourceBaseURL": "https://other.test/prdenv/160-abc/{Platform}",
+             "StaticDataMpk": {"Url": "https://other.test/prdenv/160-abc/staticdata/StaticData.pack"}},
+        ]
+        with mock.patch.object(tool, "fetch_official_game_version", return_value=None), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool.GameVersionLookup, "epinel_configs", return_value=configs), \
+                mock.patch.object(tool, "fetch_core_version") as manifest, \
+                mock.patch.object(tool, "path_works") as probe:
+            self.assertIsNone(tool.latest_catalog_url())
+            self.assertEqual(tool.fetch_latest_cloud_path(), (None, None))
+            manifest.assert_not_called()
+            probe.assert_not_called()
 
 
 class SpeedPathTest(unittest.TestCase):
@@ -563,6 +827,19 @@ class SpeedPathTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(tool.find_catalog_path(), latest)
 
+    def test_static_data_uses_official_version_and_skips_repository(self):
+        path = "/prdenv/160-abc/staticdata/data/qa-123/456/mpk/StaticData.pack"
+        with mock.patch.object(tool, "fetch_official_game_version", return_value="160.2.1"), \
+                mock.patch.object(tool, "game_install_dir", return_value=None), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[path]), \
+                mock.patch.object(tool, "path_works", return_value=True), \
+                mock.patch.object(tool, "write_speed_meta") as save, \
+                mock.patch.object(tool, "write_cache"), \
+                mock.patch.object(tool.urllib.request, "urlopen") as opener:
+            self.assertEqual(tool.find_catalog_path(), path)
+            save.assert_called_once_with(path, "160.2.1", "official")
+            opener.assert_not_called()
+
     def test_fetch_latest_cloud_path_uses_github_mirror(self):
         payload = json.dumps({
             "TargetVersion": "160.0.0",
@@ -571,31 +848,22 @@ class SpeedPathTest(unittest.TestCase):
             },
         }).encode()
 
-        class FakeResponse:
-            def __init__(self, body):
-                self.body = body
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return self.body
-
         with mock.patch.multiple(
                 tool,
                 GITHUB_MIRRORS=("https://mirror.test/",),
                 EPINELPS_GAMECONFIG_RAW="https://raw.test/config.json"), \
+                mock.patch.object(tool, "scan_logs_for_all", return_value=[]), \
+                mock.patch.object(tool, "path_works", return_value=True), \
+                mock.patch.object(tool, "write_speed_meta") as save, \
                 mock.patch.object(tool.urllib.request, "urlopen",
-                                  return_value=FakeResponse(payload)) as opener, \
+                                  side_effect=[TimeoutError(), io.BytesIO(payload)]) as opener, \
                 contextlib.redirect_stdout(io.StringIO()):
             path, version = tool.fetch_latest_cloud_path()
         self.assertEqual(version, "160.0.0")
         self.assertEqual(path, "/prdenv/160-abc/staticdata/StaticData.pack")
-        self.assertEqual(opener.call_args[0][0].full_url,
-                         "https://mirror.test/https://raw.test/config.json")
+        self.assertEqual([call.args[0].full_url for call in opener.call_args_list],
+                         [tool.LAUNCHER_VERSION_URL, "https://mirror.test/https://raw.test/config.json"])
+        save.assert_called_once_with(path, version, "epinelps")
 
     def test_stale_builtin_cache_is_replaced(self):
         with mock.patch.object(tool, "read_cache",
