@@ -951,10 +951,12 @@ class SpeedPathTest(unittest.TestCase):
 class MenuTest(BaseTest):
     def test_removed_option_is_rejected(self):
         with mock.patch.object(tool, "ask", side_effect=["10", ""]), \
+                mock.patch.object(tool.sys, "version", "3.12.10"), \
                 mock.patch.object(tool.sys, "argv", ["nikke_ping_tool.py"]):
             tool.main()
         output = self._stdout.getvalue()
-        self.assertNotIn("10)", output)
+        self.assertRegex(output, r"(?m)^[ \t]*3\) 只测几个域名")
+        self.assertNotRegex(output, r"(?m)^[ \t]*10\)")
         self.assertIn("没有这个选项。", output)
 
 
